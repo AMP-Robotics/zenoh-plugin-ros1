@@ -12,11 +12,11 @@
 //   ZettaScale Zenoh Team, <zenoh@zettascale.tech>
 //
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 use rosrust::RawMessageDescription;
 use tracing::{debug, error, info};
-use zenoh::{internal::bail, key_expr::keyexpr, Result as ZResult, Wait};
+use zenoh::{bytes::Encoding, internal::bail, key_expr::keyexpr, Result as ZResult, Wait};
 
 use super::{
     bridge_type::BridgeType, ros1_client, topic_descriptor::TopicDescriptor,
@@ -101,39 +101,36 @@ impl Ros1ToZenohClient {
         query: rosrust::RawMessage,
         zenoh_client: &zenoh_client::ZenohClient,
     ) -> rosrust::ServiceResult<rosrust::RawMessage> {
-        match zenoh_client.make_query_sync(key, query.0).await {
-            Ok(reply) => match reply.recv_async().await {
-                Ok(r) => match r.result() {
-                    Ok(sample) => {
-                        let data = sample.payload().to_bytes().into_owned();
-                        debug!("Zenoh -> ROS1: sending {} bytes!", data.len());
-                        Ok(rosrust::RawMessage(data))
-                    }
-                    Err(e) => {
-                        let error = format!("{:?}", e);
-                        error!(
-                            "ROS1 -> Zenoh Client: received Zenoh Query with error: {:?}",
-                            error
-                        );
-                        Err(error)
-                    }
-                },
-                Err(e) => {
-                    error!(
-                        "ROS1 -> Zenoh Client: error while receiving reply to Zenoh Query: {}",
-                        e
-                    );
-                    let error = e.to_string();
-                    Err(error)
-                }
-            },
+        let started = Instant::now();
+        // A query deadline leaves the outcome unknown. Forward each ROS request only once.
+        let replies = zenoh_client.make_query_sync(key, query.0).await.map_err(|e| {
+            let reason = e.to_string();
+            error!(%key, elapsed_ms = started.elapsed().as_millis(), %reason, "Could not start Zenoh service query");
+            reason
+        })?;
+        let reply = replies.recv_async().await.map_err(|e| {
+            let reason = format!("Zenoh service query completed without a reply: {e}");
+            error!(%key, elapsed_ms = started.elapsed().as_millis(), %reason);
+            reason
+        })?;
+        let replier = reply.replier_id();
+        match reply.into_result() {
+            Ok(sample) => {
+                let data = sample.payload().to_bytes().into_owned();
+                debug!(%key, ?replier, elapsed_ms = started.elapsed().as_millis(), bytes = data.len(), "Received Zenoh service reply");
+                Ok(rosrust::RawMessage(data))
+            }
             Err(e) => {
-                error!(
-                    "ROS1 -> Zenoh Client: error while creating Zenoh Query: {}",
-                    e
-                );
-                let error = e.to_string();
-                Err(error)
+                let reason = match e.payload().try_to_string() {
+                    Ok(text) if !text.is_empty() => text.into_owned(),
+                    _ => format!(
+                        "Zenoh service error (encoding {}, {} bytes)",
+                        e.encoding(),
+                        e.payload().len()
+                    ),
+                };
+                error!(%key, ?replier, elapsed_ms = started.elapsed().as_millis(), %reason, "Zenoh service query failed");
+                Err(reason)
             }
         }
     }
@@ -182,84 +179,46 @@ impl Ros1ToZenohService {
         query: zenoh::query::Query,
         topic: Arc<TopicDescriptor>,
     ) {
-        match query.payload() {
-            Some(val) => {
-                let payload = val.to_bytes().into_owned();
-                debug!(
-                    "ROS1 -> Zenoh Service: got query of {} bytes!",
-                    payload.len()
-                );
-                Self::process_query(ros1_client, query, payload, topic).await;
-            }
-            None => {
-                error!("ROS1 -> Zenoh Service: got query without value!");
-            }
-        }
-    }
-
-    async fn process_query(
-        ros1_client: Arc<rosrust::Client<rosrust::RawMessage>>,
-        query: zenoh::query::Query,
-        payload: Vec<u8>,
-        topic: Arc<TopicDescriptor>,
-    ) {
-        // rosrust is synchronous, so we will use spawn_blocking. If there will be an async mode some day for the rosrust,
-        // than reply_to_query can be refactored to async very easily
-        let res = spawn_blocking_runtime(move || {
-            let description = RawMessageDescription {
-                msg_definition: String::from("*"),
-                md5sum: topic.md5.clone(),
-                msg_type: topic.datatype.clone(),
-            };
-            ros1_client.req_with_description(&rosrust::RawMessage(payload), description)
-        })
-        .await
-        .expect("Unable to compete the task");
-        match Self::reply_to_query(res, &query).await {
-            Ok(_) => {}
-            Err(e) => {
-                error!(
-                    "ROS1 -> Zenoh Service: error replying to query on {}: {}",
-                    query.key_expr(),
-                    e
-                );
-            }
+        if let Err(e) = Self::reply_to_query(ros1_client, &query, &topic).await {
+            error!(key = %query.key_expr(), error = %e, "Could not send Zenoh service reply");
         }
     }
 
     async fn reply_to_query(
-        res: rosrust::error::tcpros::Result<rosrust::ServiceResult<rosrust::RawMessage>>,
+        ros1_client: Arc<rosrust::Client<rosrust::RawMessage>>,
         query: &zenoh::query::Query,
+        topic: &TopicDescriptor,
     ) -> ZResult<()> {
-        match res {
-            Ok(reply) => match reply {
-                Ok(reply_message) => {
-                    debug!(
-                        "ROS1 -> Zenoh Service: got reply of {} bytes!",
-                        reply_message.0.len()
-                    );
-                    query
-                        .reply(query.key_expr().clone(), reply_message.0)
-                        .await?;
-                }
-                Err(e) => {
-                    error!(
-                        "ROS1 -> Zenoh Service: got reply from ROS1 Service with error: {}",
-                        e
-                    );
-                    query.reply(query.key_expr().clone(), e).await?;
-                }
-            },
-            Err(e) => {
-                error!(
-                    "ROS1 -> Zenoh Service: error while sending request to ROS1 Service: {}",
-                    e
-                );
-                let error = e.to_string();
-                query.reply(query.key_expr().clone(), error).await?;
+        let Some(payload) = query.payload() else {
+            let reason = "Zenoh service query is missing a request payload";
+            error!(key = %query.key_expr(), %reason);
+            return query.reply_err(reason).encoding(Encoding::TEXT_PLAIN).await;
+        };
+
+        let started = Instant::now();
+        debug!(key = %query.key_expr(), bytes = payload.len(), "Received Zenoh service query for ROS1");
+        let payload = rosrust::RawMessage(payload.to_bytes().into_owned());
+        let description = RawMessageDescription {
+            msg_definition: String::from("*"),
+            md5sum: topic.md5.clone(),
+            msg_type: topic.datatype.clone(),
+        };
+        // The rosrust call blocks, so keep it off the async runtime's worker threads.
+        let result =
+            spawn_blocking_runtime(move || ros1_client.req_with_description(&payload, description))
+                .await;
+
+        let reason = match result {
+            Ok(Ok(Ok(response))) => {
+                debug!(key = %query.key_expr(), elapsed_ms = started.elapsed().as_millis(), bytes = response.0.len(), "Received ROS1 service reply");
+                return query.reply(query.key_expr().clone(), response.0).await;
             }
-        }
-        Ok(())
+            Ok(Ok(Err(reason))) => reason,
+            Ok(Err(e)) => format!("ROS1 service request failed: {e}"),
+            Err(e) => format!("ROS1 service task failed: {e}"),
+        };
+        error!(key = %query.key_expr(), elapsed_ms = started.elapsed().as_millis(), %reason, "ROS1 service query failed");
+        query.reply_err(reason).encoding(Encoding::TEXT_PLAIN).await
     }
 }
 
